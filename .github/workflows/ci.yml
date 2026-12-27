@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    paths: &paths
+      - 'klipper/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths: *paths
+  schedule:
+    # Klipper changes without us noticing, so test its master weekly
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.11', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s klipper/tests -v
+
+  klipper:
+    name: Klipper ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Last tested revision that homes Z through home_rails events
+          - name: 2026-05-23
+            ref: bd99b19b05bc9988aa652bac79fcd18fb61f064d
+          # Known good revision that homes Z through a probe session
+          - name: 2026-12-22
+            ref: f80637c298f8cfe7bf4c3fe57b5dbf7d40266e19
+          - name: master
+            ref: master
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: plugin
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: Klipper3d/klipper
+          ref: ${{ matrix.ref }}
+          path: klipper
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the ARM compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Install Klipper's Python requirements
+        run: pip install -r klipper/scripts/klippy-requirements.txt
+      - name: Build the firmware with BD_sensor.c
+        working-directory: klipper
+        run: |
+          cp ../plugin/klipper/BD_sensor.c src/
+          echo 'src-y += BD_sensor.c' >> src/Makefile
+          cp ../plugin/klipper/tests/klipper_sim/klipper.config .config
+          make olddefconfig
+          make -j"$(nproc)"
+      - name: Run the plugin against a simulated bed
+        run: python plugin/klipper/tests/klipper_sim/run.py klipper
