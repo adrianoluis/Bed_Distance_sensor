@@ -32,6 +32,7 @@ TWIST_HOVER = 1.        # nozzle height for reading the sensor
 TWIST_LIFT = 5.         # contact sensing must start out of the sensor's range
 TWIST_MAX_PRESS = 0.5   # stop this far below where the sensor puts the bed
 TWIST_MAX_LIFTOFF = 1.  # give up looking for the point where contact ends
+TWIST_RETRIES = 5       # extra touches per point if some trigger too early
 TWIST_SETTLE = 0.05     # seconds to wait after a move
 
 
@@ -714,14 +715,21 @@ class BDPrinterProbe:
             sensor_z = self._twist_sensor_z(xy, twist.speed, lift)
             toolhead.manual_move([xy[0], xy[1], None], twist.speed)
             touches = []
-            for i in range(samples):
-                touches.append(self._twist_touch_z(sensor_z))
+            for i in range(samples + TWIST_RETRIES):
+                touch, raw = self._twist_touch_z(sensor_z)
                 toolhead.manual_move([None, None, lift], self.lift_speed)
-            spread = max(touches) - min(touches)
-            if spread > tolerance:
+                gcmd.respond_info("%s%.1f touch %d: %.4f, raw %d"
+                                  % (axis, point, i + 1, touch, raw))
+                # Triggering in the air or on filament only ever gives a Z
+                # that is too high, so the lowest touches are the real ones
+                touches = sorted(touches + [touch])
+                spread = touches[:samples][-1] - touches[0]
+                if len(touches) >= samples and spread <= tolerance:
+                    break
+            else:
                 raise gcmd.error("Nozzle contact is not repeatable at %s%.1f:"
                                  " %.3fmm spread" % (axis, point, spread))
-            nozzle_z = sorted(touches)[samples // 2]
+            nozzle_z = touches[samples // 2]
             if nozzle_z - sensor_z > TWIST_MAX_PRESS:
                 raise gcmd.error("Triggered in the air at %s%.1f, try a higher"
                                  " second_homing_speed" % (axis, point))
@@ -811,7 +819,8 @@ class BDPrinterProbe:
         return total / len(heights)
 
     def _twist_touch_z(self, expected_z):
-        """Touch the bed below the nozzle, return the Z where contact ends.
+        """Touch the bed below the nozzle. Returns the Z where contact ends
+        and the raw sensor reading during contact.
 
         Must not change Klipper's Z position, or the result can't be compared
         with the sensor. Leaves the nozzle just above the bed.
@@ -867,7 +876,7 @@ class BDPrinterProbe:
         if not square:
             raise self.printer.command_error("Unstable sensor reading")
         slope = sum([(r - mean_raw) * (h - mean_z) for r, h in climb]) / square
-        return mean_z - slope * mean_raw
+        return mean_z - slope * mean_raw, contact
 
 # BDsensor wrapper that enables probe specific features
 # set this type of sda_pin 2 as virtual endstop

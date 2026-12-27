@@ -150,8 +150,25 @@ class TwistTests(unittest.TestCase):
         raise sim.CommandError("No trigger on probe after full movement")
 
     def test_aborts_when_touches_do_not_repeat(self):
-        self.p.bed.surface = lambda x, y: .04 * (len(self.p.probing) % 2)
+        self.p.bed.surface = lambda x, y: .04 * len(self.p.probing)
         self.assertRefused("not repeatable", AXIS='Y')
+        self.assertEqual(len(self.p.probing), 3 + sim.BD.TWIST_RETRIES)
+
+    def test_ignores_touches_that_triggered_too_early(self):
+        # In the air or on filament, so always too high
+        self.p.bed.tilt = tilted
+        probing_move = self.p.probing_move
+
+        def early(*args):
+            count = len(self.p.probing)
+            with mock.patch.object(sim, 'OVERTRAVEL',
+                                   -.27 if count % 4 == 1 else .05):
+                return probing_move(*args)
+        self.p.probing_move = early
+        self.p.command(COMMAND, AXIS='Y')
+        self.assertGreater(len(self.p.probing), 18)
+        self.assertClose(self.twist.zy_compensations, self.expected(
+            [tilted(FIXED, y - sim.Y_OFFSET) for y in self.points()]))
 
     def test_aborts_when_triggered_in_the_air(self):
         overtravel = mock.patch.object(sim, 'OVERTRAVEL', -.8)
