@@ -22,8 +22,10 @@ TIMEOUT = 120
 Z_OFFSET = -0.06
 HOME = ['contactless 5.0', 'contact 3.0']
 PROBE = ['contactless 3.0']
+TOUCH = ['contact 3.0']
 
-# name: (gcode, expected Z moves, {check: expected true nozzle height})
+# name: (gcode, expected Z moves, {check: expected true nozzle height},
+#        expected twist correction, if any)
 # After PROBE only the nozzle height is checked: batch mode probes all the way
 # to position_min, which leaves Klipper's own Z meaningless.
 SCENARIOS = {
@@ -78,6 +80,28 @@ SCENARIOS = {
         G28 Z
         SIM_CHECK NAME=homed""",
         ['contact 3.0'] + HOME, {'homed': 5.}),
+    # The sensor error grows by 0.14mm from front to back
+    'twist': ("""
+        G28
+        SIM_BED TILT=0.0005 UNEVEN=0.2
+        BDSENSOR_TWIST_CALIBRATE AXIS=Y POINTS=5 SAMPLES=2
+        SIM_CHECK NAME=calibrated
+        G1 X175 Y30 Z1 F3000
+        SIM_SCAN
+        G1 Y120
+        SIM_SCAN
+        G1 Y290
+        SIM_SCAN
+        G1 X100 Y100 Z3 F3000
+        SIM_CHECK NAME=moved""",
+        HOME + TOUCH * 12, {'calibrated': 5., 'moved': 3.},
+        [-.07, -.035, 0., .035, .07]),
+    'twist_flat': ("""
+        G28
+        SIM_BED UNEVEN=0.2
+        BDSENSOR_TWIST_CALIBRATE AXIS=Y POINTS=5 SAMPLES=1
+        SIM_CHECK NAME=calibrated""",
+        HOME + TOUCH * 6, {'calibrated': 5.}, [0.] * 5),
 }
 
 
@@ -102,7 +126,7 @@ def run(klipper, name, gcode):
     return status, log
 
 
-def verify(status, log, moves, checks):
+def verify(status, log, moves, checks, twist=()):
     errors = []
     if status[0] != 0:
         errors.append("klippy exit status %s" % (status[0],))
@@ -124,6 +148,14 @@ def verify(status, log, moves, checks):
         if name != 'probe' and abs(z - nozzle - Z_OFFSET) > .03:
             errors.append("%s: Z is off by %.3f, expected %.3f"
                           % (name, z - nozzle, Z_OFFSET))
+    scans = [float(z) for z in re.findall(r'SIM scan error (\S+)', log)]
+    if scans and max(scans) - min(scans) > .02:
+        errors.append("corrected bed heights are off by %s" % (scans,))
+    got = re.findall(r'SIM twist \S+ (.*)', log)
+    got = [float(z) for z in got[-1].split()] if got else []
+    if (len(got) != len(twist)
+            or any(abs(g - t) > .01 for g, t in zip(got, twist))):
+        errors.append("twist correction %s, expected %s" % (got, list(twist)))
     return errors
 
 

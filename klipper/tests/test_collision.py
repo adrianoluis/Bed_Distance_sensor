@@ -25,6 +25,7 @@ MODULE = os.environ.get('BDSENSOR_PY',
 
 Z_OFFSET = -0.062
 POSITION_ENDSTOP = 1.2
+Y_OFFSET = 20.5
 HOMING_SPEED = 5.
 CONTACT_SPEED = 3.
 OVERTRAVEL = 0.05       # how far a contact move presses before it stops
@@ -105,6 +106,8 @@ class Bed:
         self.lowest = self.nozzle
         self.raw_mode = False
         self.drift = 0.         # sensor reading error, cleared by calibration
+        self.surface = lambda x, y: 0.  # bed height at a point
+        self.tilt = lambda x, y: 0.     # sensor error with the toolhead there
         self.mcu = mock.MagicMock()
 
     # toolhead interface
@@ -158,7 +161,9 @@ class Bed:
             self.drift = 0.
         elif cmd == BD.CMD_READ_DATA:
             # The reading stops changing once the nozzle rests on the bed
-            height = max(self.nozzle, 0.)
+            height = (max(self.nozzle, self.surface(self.x, self.y))
+                      - self.surface(self.x, self.y + Y_OFFSET)
+                      + self.tilt(self.x, self.y))
             if self.raw_mode:
                 return min(int(round(200 + height * 250)), 1023)
             return min(int(round((height + self.drift) * 100)), 390)
@@ -256,7 +261,7 @@ class Printer:
         self.chip.is_fileoutput.return_value = False
         config = Config(self, 'BDsensor', {
             'sda_pin': 'PB8', 'scl_pin': 'PB9', 'delay': '10',
-            'z_offset': Z_OFFSET, 'y_offset': 20.5, 'no_stop_probe': '',
+            'z_offset': Z_OFFSET, 'y_offset': Y_OFFSET, 'no_stop_probe': '',
             'position_endstop': POSITION_ENDSTOP, 'collision_homing': 1,
             'collision_calibrate': 1, 'speed': 3., 'homing_cmd': 'G990028',
         }, {'stepper_z': z})
@@ -268,7 +273,9 @@ class Printer:
 
     # printer / gcode / pins / homing objects, as the module sees them
     def lookup_object(self, name, *default):
-        return self.objects.get(name) or mock.MagicMock()
+        if name in self.objects:
+            return self.objects[name]
+        return mock.MagicMock()
 
     def load_object(self, config, name):
         return self.lookup_object(name)
@@ -277,7 +284,12 @@ class Printer:
         self.objects[name] = obj
 
     def get_reactor(self):
-        return mock.MagicMock()
+        reactor = mock.MagicMock()
+        reactor.monotonic.return_value = 0.
+        return reactor
+
+    def is_shutdown(self):
+        return False
 
     def register_event_handler(self, event, callback):
         self.handlers[event].append(callback)
@@ -331,6 +343,11 @@ class Printer:
             self.send_event('homing:homing_move_end', hmove)
             raise CommandError("No trigger on probe after full movement")
         target = -OVERTRAVEL if contact else stop_on / 100. - self.bed.drift
+        target += self.bed.surface(self.bed.x, self.bed.y)
+        if pos is not None and self.bed.z + target - self.bed.nozzle < pos[2]:
+            self.bed.manual_move([None, None, pos[2]], speed)
+            self.send_event('homing:homing_move_end', hmove)
+            raise CommandError("No trigger on probe after full movement")
         self.bed.z += target - self.bed.nozzle
         self.bed.nozzle = target
         if not contact:

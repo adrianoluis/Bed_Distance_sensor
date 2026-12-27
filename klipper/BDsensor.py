@@ -27,6 +27,13 @@ CMD_SWITCH_MODE = 1023
 DATA_ERROR = 1024
 CMD_READ_ENDSTOP = 1033
 
+# BDSENSOR_TWIST_CALIBRATE, all in mm
+TWIST_HOVER = 1.        # nozzle height for reading the sensor
+TWIST_LIFT = 5.         # contact sensing must start out of the sensor's range
+TWIST_MAX_PRESS = 0.5   # stop this far below where the sensor puts the bed
+TWIST_MAX_LIFTOFF = 1.  # give up looking for the point where contact ends
+TWIST_SETTLE = 0.05     # seconds to wait after a move
+
 
 # Calculate a move's accel_t, cruise_t, and cruise_v
 def calc_move_time(dist, speed, accel):
@@ -169,6 +176,9 @@ class BDPrinterProbe:
             self.cmd_Z_OFFSET_APPLY_PROBE,
             desc=self.cmd_Z_OFFSET_APPLY_PROBE_help
         )
+        self.gcode.register_command(
+            'BDSENSOR_TWIST_CALIBRATE', self.cmd_TWIST_CALIBRATE,
+            desc=self.cmd_TWIST_CALIBRATE_help)
         gcode = self.printer.lookup_object('gcode')
         self.dummy_gcode_cmd = gcode.create_gcode_command("", "", {})
         self.reactor = self.printer.get_reactor()
@@ -680,6 +690,184 @@ class BDPrinterProbe:
                 % (self.name, new_calibrate))
             configfile.set(self.name, 'z_offset', "%.3f" % (new_calibrate,))
 
+
+    # Automatic calibration of Klipper's [axis_twist_compensation]: measure
+    # bed points with the sensor and with the nozzle, and store how much the
+    # difference changes along the axis. Klipper applies the result.
+    cmd_TWIST_CALIBRATE_help = "Calibrate axis_twist_compensation by contact"
+
+    def cmd_TWIST_CALIBRATE(self, gcmd):
+        axis = gcmd.get('AXIS', 'X').upper()
+        count = gcmd.get_int('POINTS', 5, minval=2)
+        samples = gcmd.get_int('SAMPLES', 3, minval=1)
+        tolerance = gcmd.get_float('TOLERANCE', 0.03, above=0.)
+        if axis not in ('X', 'Y'):
+            raise gcmd.error("AXIS must be X or Y")
+        twist, start, end, fixed = self._twist_check(gcmd, axis)
+        toolhead = self.printer.lookup_object('toolhead')
+        lift = max(twist.horizontal_move_z, TWIST_LIFT)
+        points = [start + i * (end - start) / (count - 1)
+                  for i in range(count)]
+
+        def measure(point):
+            xy = (point, fixed) if axis == 'X' else (fixed, point)
+            sensor_z = self._twist_sensor_z(xy, twist.speed, lift)
+            toolhead.manual_move([xy[0], xy[1], None], twist.speed)
+            touches = []
+            for i in range(samples):
+                touches.append(self._twist_touch_z(sensor_z))
+                toolhead.manual_move([None, None, lift], self.lift_speed)
+            spread = max(touches) - min(touches)
+            if spread > tolerance:
+                raise gcmd.error("Nozzle contact is not repeatable at %s%.1f:"
+                                 " %.3fmm spread" % (axis, point, spread))
+            nozzle_z = sorted(touches)[samples // 2]
+            if nozzle_z - sensor_z > TWIST_MAX_PRESS:
+                raise gcmd.error("Triggered in the air at %s%.1f, try a higher"
+                                 " second_homing_speed" % (axis, point))
+            gcmd.respond_info("%s%.1f: sensor %.4f, nozzle %.4f, spread %.4f"
+                              % (axis, point, sensor_z, nozzle_z, spread))
+            return sensor_z - nozzle_z
+
+        try:
+            toolhead.manual_move([None, None, lift], self.lift_speed)
+            errors = [measure(point) for point in points]
+            drift = measure(points[0]) - errors[0]
+        except self.printer.command_error:
+            if not self.printer.is_shutdown():
+                toolhead.manual_move([None, None, lift], self.lift_speed)
+            raise
+        if abs(drift) > tolerance:
+            raise gcmd.error("The first point drifted by %.3fmm, let the"
+                             " printer warm up and try again" % drift)
+        mean = sum(errors) / count
+        result = [mean - error for error in errors]
+        a = axis.lower()
+        key = 'z_compensations' if axis == 'X' else 'zy_compensations'
+        setattr(twist, key, result)
+        setattr(twist, 'compensation_start_' + a, start)
+        setattr(twist, 'compensation_end_' + a, end)
+        values = ', '.join(["%.6f" % z for z in result])
+        configfile = self.printer.lookup_object('configfile')
+        section = 'axis_twist_compensation'
+        configfile.set(section, key, values)
+        configfile.set(section, 'compensation_start_' + a, "%.3f" % start)
+        configfile.set(section, 'compensation_end_' + a, "%.3f" % end)
+        gcmd.respond_info(
+            "%s twist: %s (range %.3fmm)\n"
+            "In use now. SAVE_CONFIG stores it and restarts the printer.\n"
+            "Make a new bed mesh afterwards."
+            % (axis, values, max(result) - min(result)))
+
+    def _twist_check(self, gcmd, axis):
+        sensor = self.mcu_probe
+        twist = self.printer.lookup_object('axis_twist_compensation', None)
+        if twist is None:
+            raise gcmd.error("Add [axis_twist_compensation] to the config")
+        if sensor.endstop_pin_num != sensor.sda_pin_num:
+            raise gcmd.error("Not supported together with endstop_pin")
+        a, b = ('x', 'y') if axis == 'X' else ('y', 'x')
+        options = ['calibrate_start_' + a, 'calibrate_end_' + a,
+                   'calibrate_' + b]
+        values = [getattr(twist, option) for option in options]
+        if None in values or values[0] >= values[1]:
+            raise gcmd.error("Set %s, %s and %s in [axis_twist_compensation]"
+                             % tuple(options))
+        if sensor.adjust_range:
+            raise gcmd.error("Turn off REAL_TIME_HEIGHT first")
+        toolhead = self.printer.lookup_object('toolhead')
+        homed = toolhead.get_status(self.reactor.monotonic())['homed_axes']
+        if any(axis not in homed for axis in 'xyz'):
+            raise gcmd.error("Must home all axes first")
+        if "V1." not in sensor.bdversion:
+            sensor.BD_version(self.gcode, 5)
+        if sensor.switch_mode != 1:
+            raise gcmd.error("The sensor firmware does not support contact"
+                             " sensing")
+        return [twist] + values
+
+    def _twist_settle(self):
+        self.printer.lookup_object('toolhead').wait_moves()
+        self.reactor.pause(self.reactor.monotonic() + TWIST_SETTLE)
+
+    def _twist_sensor_z(self, xy, speed, lift):
+        """Z at which the sensor expects the nozzle to touch the bed at xy."""
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.manual_move([xy[0] - self.x_offset, xy[1] - self.y_offset,
+                              None], speed)
+        # Readings are 0.01mm steps, averaging over that distance gets finer
+        heights = [TWIST_HOVER + i * .0025 for i in range(4)]
+        total = 0.
+        for z in heights:
+            toolhead.manual_move([None, None, z], self.lift_speed)
+            self._twist_settle()
+            self.mcu_probe.BD_Sensor_Read(2)
+            distance = self.mcu_probe.bd_value
+            if not TWIST_HOVER - .7 < distance < TWIST_HOVER + 2.:
+                raise self.printer.command_error(
+                    "Sensor reading out of range: %.2fmm" % distance)
+            total += z - distance
+        toolhead.manual_move([None, None, lift], self.lift_speed)
+        return total / len(heights)
+
+    def _twist_touch_z(self, expected_z):
+        """Touch the bed below the nozzle, return the Z where contact ends.
+
+        Must not change Klipper's Z position, or the result can't be compared
+        with the sensor. Leaves the nozzle just above the bed.
+        """
+        sensor = self.mcu_probe
+        pos = self.printer.lookup_object('toolhead').get_position()
+        pos[2] = expected_z - TWIST_MAX_PRESS
+        collision_homing = sensor.collision_homing
+        sensor.homing = sensor.collision_homing = 1
+        try:
+            self.printer.lookup_object('homing').probing_move(
+                sensor, pos, self.z_second_homing_speed)
+        finally:
+            sensor.homing = 0
+            sensor.collision_homing = collision_homing
+        sensor.I2C_BD_send(CMD_DISTANCE_RAWDATA_TYPE)
+        sensor.I2C_BD_send(CMD_DISTANCE_RAWDATA_TYPE)
+        try:
+            return self._twist_liftoff_z()
+        finally:
+            sensor.I2C_BD_send(CMD_DISTANCE_MODE)
+
+    def _twist_liftoff_z(self):
+        """Raise the nozzle until the raw reading climbs, then follow that
+        climb back down to the reading during contact."""
+        toolhead = self.printer.lookup_object('toolhead')
+
+        def read():
+            self._twist_settle()
+            values = [self.mcu_probe.I2C_BD_send(CMD_READ_DATA, 1)
+                      for i in range(3)]
+            if max(values) >= DATA_ERROR:
+                raise self.printer.command_error("Bed Distance Sensor data"
+                                                 " error")
+            return sum(values) / 3.
+        start_z = z = toolhead.get_position()[2]
+        contact = raw = read()
+        climb = []
+        while raw < contact + 40:
+            if z - start_z > TWIST_MAX_LIFTOFF:
+                raise self.printer.command_error(
+                    "The nozzle did not leave the bed")
+            z += .01
+            toolhead.manual_move([None, None, z], self.lift_speed)
+            raw = read()
+            if raw >= contact + 10:
+                climb.append((raw - contact, z))
+        # Least squares line of Z against the raw reading
+        count = float(len(climb))
+        mean_raw = sum([r for r, h in climb]) / count
+        mean_z = sum([h for r, h in climb]) / count
+        square = sum([(r - mean_raw)**2 for r, h in climb])
+        if not square:
+            raise self.printer.command_error("Unstable sensor reading")
+        slope = sum([(r - mean_raw) * (h - mean_z) for r, h in climb]) / square
+        return mean_z - slope * mean_raw
 
 # BDsensor wrapper that enables probe specific features
 # set this type of sda_pin 2 as virtual endstop
